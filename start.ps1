@@ -4,7 +4,17 @@ Set-Location $PSScriptRoot
 if (-not (Test-Path ".venv\Scripts\python.exe")) {
     Write-Host "[*] Creating virtual environment..."
     python -m venv .venv
-    .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+    if ($LASTEXITCODE -ne 0) {
+        Write-Error "Failed to create .venv"
+        exit 1
+    }
+}
+
+Write-Host "[*] Installing/repairing dependencies..."
+.\.venv\Scripts\python.exe -m pip install --disable-pip-version-check -r requirements.txt
+if ($LASTEXITCODE -ne 0) {
+    Write-Error "Dependency installation failed"
+    exit 1
 }
 
 if (Test-Path ".env") {

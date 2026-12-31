@@ -1,5 +1,16 @@
+.git
+.gitignore
 .venv
 __pycache__
 *.pyc
 .env
+.env.*
+*.log
+cookies.txt
+*.cookie
+secrets
 tests
+docs
+.github
+inj_results.json
+leak_results.json
