@@ -20,12 +20,15 @@ import re
 import secrets
 import time
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
+from starlette.datastructures import MutableHeaders
 
 LOG = logging.getLogger("sxw2api")
 
@@ -92,10 +95,12 @@ APP8_THINKING_BUDGET = max(0, int(os.getenv("SXW_APP8_THINKING_BUDGET", "1000"))
 APP8_INTERNET_SEARCH = int(os.getenv("SXW_APP8_INTERNET_SEARCH", "2"))
 APP8_DEEP_SEARCH = int(os.getenv("SXW_APP8_DEEP_SEARCH", "2"))
 
+HOST = os.getenv("HOST", "127.0.0.1").strip() or "127.0.0.1"
 PROXY_API_KEY = os.getenv("PROXY_API_KEY", "").strip()
 HISTORY_LIMIT = max(0, int(os.getenv("HISTORY_LIMIT", "20")))
 UPSTREAM_TIMEOUT = float(os.getenv("UPSTREAM_TIMEOUT", "240"))
 MAX_CONCURRENCY = max(1, int(os.getenv("MAX_CONCURRENCY", "4")))
+QUEUE_TIMEOUT = float(os.getenv("QUEUE_TIMEOUT", "30"))
 TRUST_ENV_PROXY = env_bool("TRUST_ENV_PROXY", False)
 USE_YOUKE = env_bool("USE_YOUKE", True)
 UPSTREAM_COOKIE = os.getenv("SXW_COOKIE", "").strip()
@@ -103,6 +108,19 @@ UPSTREAM_MODEL_NAME = os.getenv("UPSTREAM_MODEL_NAME", "").strip()
 DEFAULT_MODEL = os.getenv("DEFAULT_MODEL", "shixiaowen")
 SYSTEM_MODE = os.getenv("SYSTEM_MODE", "prepend").strip().lower()
 IGNORE_TOOLS = env_bool("IGNORE_TOOLS", False)
+APP8_IMAGES = env_bool("SXW_APP8_IMAGES", False)
+DONE_IS_COMPLETE = env_bool("SXW_DONE_IS_COMPLETE", False)
+SESSION_CLEANUP_TIMEOUT = float(os.getenv("SESSION_CLEANUP_TIMEOUT", "5"))
+CORS_ORIGINS = [
+    item.strip()
+    for item in os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if item.strip()
+]
+COOKIE_COMPOSE_IDS = {8}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+REQUEST_ID: ContextVar[str] = ContextVar("sxw2api_request_id", default="")
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -133,6 +151,19 @@ APP8_SPEC: Dict[str, Any] = {
     "execution_agent": "build",
     "desc": "DeepSeek 内网（app 8，通用问答，需登录 Cookie）",
 }
+
+def with_app_defaults(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """按 compose_id 继承内置应用的默认字段，再合并显式覆盖项。"""
+    compose_id = spec.get("compose_id")
+    if compose_id == 8:
+        merged = dict(APP8_SPEC)
+    else:
+        merged = {"deep": False}
+    merged.update(spec)
+    if compose_id is not None:
+        merged["compose_id"] = compose_id
+    return merged
+
 
 MODELS: Dict[str, Dict[str, Any]] = {
     # 石小问（本尊）
@@ -186,7 +217,7 @@ try:
     if isinstance(_extra, dict):
         for _k, _v in _extra.items():
             if isinstance(_v, dict) and isinstance(_v.get("compose_id"), int):
-                MODELS[str(_k)] = _v
+                MODELS[str(_k)] = with_app_defaults(dict(_v))
 except Exception:  # noqa: BLE001
     LOG.warning("SXW_MODELS 不是合法 JSON，已忽略")
 
@@ -196,14 +227,12 @@ def resolve_model(name: Any) -> Optional[Dict[str, Any]]:
         return None
     name = name.strip()
     if name in MODELS:
-        return dict(MODELS[name])
+        return with_app_defaults(dict(MODELS[name]))
     # app:<id> 或纯数字，直接指向 compose_id
     match = re.fullmatch(r"(?:app:)?(\d+)", name)
     if match:
         compose_id = int(match.group(1))
-        if compose_id == 8:
-            return dict(APP8_SPEC)
-        return {"compose_id": compose_id, "deep": False}
+        return with_app_defaults({"compose_id": compose_id})
     return None
 
 
@@ -228,14 +257,16 @@ class ClientError(Exception):
         self.code = code
 
     def body(self) -> Dict[str, Any]:
-        return {
-            "error": {
-                "message": self.message,
-                "type": self.err_type,
-                "param": self.param,
-                "code": self.code,
-            }
+        error: Dict[str, Any] = {
+            "message": self.message,
+            "type": self.err_type,
+            "param": self.param,
+            "code": self.code,
         }
+        request_id = REQUEST_ID.get()
+        if request_id:
+            error["request_id"] = request_id
+        return {"error": error}
 
 
 class UpstreamError(Exception):
@@ -255,14 +286,16 @@ class UpstreamError(Exception):
         self.code = code
 
     def body(self) -> Dict[str, Any]:
-        return {
-            "error": {
-                "message": self.message,
-                "type": self.err_type,
-                "param": self.param,
-                "code": self.code,
-            }
+        error: Dict[str, Any] = {
+            "message": self.message,
+            "type": self.err_type,
+            "param": self.param,
+            "code": self.code,
         }
+        request_id = REQUEST_ID.get()
+        if request_id:
+            error["request_id"] = request_id
+        return {"error": error}
 
 
 # ---------------------------------------------------------------------------
@@ -323,13 +356,25 @@ def build_messages(messages: Any) -> Tuple[str, List[Dict[str, str]], List[str]]
             # 上游没有工具调用协议；把工具结果降级为上下文文本。
             text, _ = content_to_text(message.get("content"))
             if text.strip():
-                turns.append({"role": "assistant", "content": f"[工具结果]\n{text}"})
+                turns.append({
+                    "role": "assistant",
+                    "content": f"[工具结果]\n{text}",
+                    "is_tool": True,
+                    "source_index": index,
+                })
             continue
 
         text, images = content_to_text(message.get("content"))
-        if role == "assistant" and not text and message.get("tool_calls"):
+        has_tool_calls = bool(message.get("tool_calls"))
+        if role == "assistant" and not text and has_tool_calls:
             text = json.dumps(message["tool_calls"], ensure_ascii=False)
-        turns.append({"role": role, "content": text, "images": images})
+        turns.append({
+            "role": role,
+            "content": text,
+            "images": images,
+            "is_tool_call": has_tool_calls,
+            "source_index": index,
+        })
 
     last_user_index: Optional[int] = None
     for i in range(len(turns) - 1, -1, -1):
@@ -356,6 +401,33 @@ def build_messages(messages: Any) -> Tuple[str, List[Dict[str, str]], List[str]]
     if HISTORY_LIMIT and len(history) > HISTORY_LIMIT:
         history = history[-HISTORY_LIMIT:]
 
+    trailing = turns[last_user_index + 1:]
+    trailing_tools = [
+        turn for turn in trailing if turn.get("is_tool") or turn.get("is_tool_call")
+    ]
+    if trailing_tools and not IGNORE_TOOLS:
+        offending = next(
+            (turn for turn in trailing_tools if turn.get("is_tool")),
+            trailing_tools[0],
+        )
+        raise ClientError(
+            "Trailing tool calls/results are not supported by this upstream. "
+            "Set IGNORE_TOOLS=true to send them as plain-text context.",
+            param=f"messages[{offending.get('source_index', 0)}]",
+            code="tools_not_supported",
+        )
+    if trailing_tools and IGNORE_TOOLS:
+        blocks: List[str] = []
+        for turn in trailing_tools:
+            label = "[工具结果]" if turn.get("is_tool") else "[工具调用]"
+            text = (turn.get("content") or "").strip()
+            if text:
+                blocks.append(
+                    f"{label}（messages[{turn.get('source_index', 0)}]）\n{text}"
+                )
+        if blocks:
+            content = content + "\n\n" + "\n\n".join(blocks)
+
     if system_texts:
         system_text = "\n\n".join(system_texts)
         if SYSTEM_MODE == "prepend":
@@ -376,7 +448,21 @@ def build_messages(messages: Any) -> Tuple[str, List[Dict[str, str]], List[str]]
 
 _OPEN_RE = re.compile(r"<think>|&lt;think&gt;", re.IGNORECASE)
 _CLOSE_RE = re.compile(r"</think>|&lt;/think&gt;", re.IGNORECASE)
-_MAX_TAG = 16
+_TAG_TEXTS = ("<think>", "</think>", "&lt;think&gt;", "&lt;/think&gt;")
+
+
+def _partial_tag_len(text: str) -> int:
+    """返回末尾仍可能拼成 think 标签的最长后缀长度。"""
+    lower = text.lower()
+    best = 0
+    for tag in _TAG_TEXTS:
+        limit = min(len(lower), len(tag) - 1)
+        for length in range(limit, 0, -1):
+            if lower.endswith(tag[:length]):
+                if length > best:
+                    best = length
+                break
+    return best
 
 
 class ThinkFilter:
@@ -395,9 +481,11 @@ class ThinkFilter:
             if self.inside:
                 match = _CLOSE_RE.search(self.pending)
                 if not match:
-                    if len(self.pending) > _MAX_TAG:
-                        reason_parts.append(self.pending[:-_MAX_TAG])
-                        self.pending = self.pending[-_MAX_TAG:]
+                    keep = _partial_tag_len(self.pending)
+                    cut = len(self.pending) - keep
+                    if cut > 0:
+                        reason_parts.append(self.pending[:cut])
+                        self.pending = self.pending[cut:]
                     break
                 reason_parts.append(self.pending[: match.start()])
                 self.pending = self.pending[match.end():]
@@ -405,9 +493,11 @@ class ThinkFilter:
             else:
                 match = _OPEN_RE.search(self.pending)
                 if not match:
-                    if len(self.pending) > _MAX_TAG:
-                        text_parts.append(self.pending[:-_MAX_TAG])
-                        self.pending = self.pending[-_MAX_TAG:]
+                    keep = _partial_tag_len(self.pending)
+                    cut = len(self.pending) - keep
+                    if cut > 0:
+                        text_parts.append(self.pending[:cut])
+                        self.pending = self.pending[cut:]
                     break
                 text_parts.append(self.pending[: match.start()])
                 self.pending = self.pending[match.end():]
@@ -496,7 +586,25 @@ def delta_from_d(d: Dict[str, Any]) -> str:
     return ""
 
 
-async def iter_sse(resp: httpx.Response) -> AsyncIterator[Dict[str, Any]]:
+def _upstream_code_error(code: Any) -> UpstreamError:
+    if str(code) == "10042":
+        return UpstreamError(
+            "Upstream login expired; refresh SXW_COOKIE.",
+            401,
+            "authentication_error",
+            code="upstream_login_expired",
+        )
+    return UpstreamError(
+        "Upstream request failed.",
+        502,
+        "upstream_error",
+        code="upstream_error",
+    )
+
+
+async def iter_sse(
+    resp: httpx.Response, done_is_complete: bool = False
+) -> AsyncIterator[Dict[str, Any]]:
     async for line in resp.aiter_lines():
         if not line:
             continue
@@ -508,27 +616,50 @@ async def iter_sse(resp: httpx.Response) -> AsyncIterator[Dict[str, Any]]:
         if not payload:
             continue
         if payload in ("[DONE]", "DONE"):
+            if done_is_complete:
+                yield {"e": 1, "d": {}}
             break
+        if payload.lower() in ("ping", "heartbeat", "keepalive"):
+            continue
         try:
             obj = json.loads(payload)
         except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict):
-            yield obj
+            raise UpstreamError(
+                "Upstream sent a malformed SSE event.",
+                502,
+                "upstream_error",
+                code="upstream_bad_event",
+            ) from None
+        if not isinstance(obj, dict):
+            raise UpstreamError(
+                "Upstream sent a malformed SSE event.",
+                502,
+                "upstream_error",
+                code="upstream_bad_event",
+            )
+        yield obj
 
 
 def extract_json_answer(obj: Any) -> Tuple[str, Optional[Dict[str, Any]]]:
     if not isinstance(obj, dict):
-        raise UpstreamError("Upstream returned an invalid response.")
+        raise UpstreamError(
+            "Upstream returned an invalid response.",
+            502,
+            "upstream_error",
+            code="upstream_invalid_response",
+        )
     code = obj.get("e")
     if code not in (0, None):
-        if str(code) == "10042":
-            raise UpstreamError(str(obj.get("m") or "请登录"), 401, "authentication_error")
-        raise UpstreamError(str(obj.get("m") or "Upstream request failed."), 502)
+        raise _upstream_code_error(code)
 
     data = obj.get("d")
     if not isinstance(data, dict):
-        raise UpstreamError(str(obj.get("m") or "Upstream returned no data."), 502)
+        raise UpstreamError(
+            "Upstream returned no data.",
+            502,
+            "upstream_error",
+            code="upstream_no_data",
+        )
 
     usage = usage_from_d(data)
     answer = data.get("answer")
@@ -609,6 +740,24 @@ def make_chunk(
     }
 
 
+def _finish_reason_from(event: Dict[str, Any], data: Dict[str, Any]) -> str:
+    candidates: List[Any] = [event.get("finish_reason"), data.get("finish_reason")]
+    ext = data.get("ext")
+    if isinstance(ext, dict):
+        candidates.append(ext.get("finish_reason"))
+    original = _original_stream(data)
+    if original:
+        choices = original.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            candidates.append(choices[0].get("finish_reason"))
+    for value in candidates:
+        if isinstance(value, str) and value in {
+            "stop", "length", "content_filter", "tool_calls"
+        }:
+            return value
+    return "stop"
+
+
 async def iter_openai_chunks(
     events: AsyncIterator[Dict[str, Any]],
     model: str,
@@ -616,7 +765,12 @@ async def iter_openai_chunks(
     created: int,
     include_usage: bool,
 ) -> AsyncIterator[Dict[str, Any]]:
-    state: Dict[str, Any] = {"raw": [], "usage": None, "finished": False}
+    state: Dict[str, Any] = {
+        "raw": [],
+        "usage": None,
+        "completed": False,
+        "finish_reason": "stop",
+    }
     think = ThinkFilter()
 
     # OpenAI 流式首包先给 role。
@@ -634,19 +788,27 @@ async def iter_openai_chunks(
                 state["usage"] = usage
 
         if code not in (0, 1):
-            if str(code) == "10042":
-                raise UpstreamError(str(event.get("m") or "请登录"), 401, "authentication_error")
-            raise UpstreamError(str(event.get("m") or "Upstream error."), 502)
+            raise _upstream_code_error(code)
 
         if not isinstance(data, dict):
             if code == 1:
-                raise UpstreamError(str(event.get("m") or "Upstream error."), 502)
+                raise UpstreamError(
+                    "Upstream sent an invalid completion event.",
+                    502,
+                    "upstream_error",
+                    code="upstream_bad_completion",
+                )
             message = event.get("m")
             if message and message != "操作成功":
-                raise UpstreamError(str(message), 502)
+                raise UpstreamError(
+                    "Upstream reported an error.",
+                    502,
+                    "upstream_error",
+                    code="upstream_error",
+                )
             continue
 
-        if state["finished"]:
+        if state["completed"]:
             # 结束事件之后通常只剩 usage（有的版本单独一包），上面已经采集。
             continue
 
@@ -663,7 +825,8 @@ async def iter_openai_chunks(
                 else:
                     delta = full
                     state["raw"].append(full)
-            state["finished"] = True
+            state["completed"] = True
+            state["finish_reason"] = _finish_reason_from(event, data)
         else:
             delta = delta_from_d(data)
             if delta:
@@ -684,7 +847,15 @@ async def iter_openai_chunks(
     if reasoning:
         yield make_chunk(chat_id, model, created, {"reasoning_content": reasoning})
 
-    yield make_chunk(chat_id, model, created, {}, "stop")
+    if not state["completed"]:
+        raise UpstreamError(
+            "Upstream stream ended without a completion event.",
+            502,
+            "upstream_error",
+            code="upstream_incomplete_stream",
+        )
+
+    yield make_chunk(chat_id, model, created, {}, state["finish_reason"])
 
     if include_usage and state["usage"]:
         yield {
@@ -702,15 +873,17 @@ async def collect_chat(
     model: str,
     chat_id: str,
     created: int,
-) -> Tuple[str, str, Optional[Dict[str, Any]]]:
+) -> Tuple[str, str, Optional[Dict[str, Any]], str]:
     text_parts: List[str] = []
     reasoning_parts: List[str] = []
     usage: Optional[Dict[str, Any]] = None
+    finish_reason = "stop"
 
     async for chunk in iter_openai_chunks(events, model, chat_id, created, True):
         choices = chunk.get("choices")
-        if isinstance(choices, list) and choices:
-            delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            choice = choices[0]
+            delta = choice.get("delta")
             if isinstance(delta, dict):
                 content = delta.get("content")
                 if isinstance(content, str) and content:
@@ -718,10 +891,13 @@ async def collect_chat(
                 reasoning = delta.get("reasoning_content")
                 if isinstance(reasoning, str) and reasoning:
                     reasoning_parts.append(reasoning)
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                finish_reason = reason
         if isinstance(chunk.get("usage"), dict):
             usage = chunk["usage"]
 
-    return "".join(text_parts), "".join(reasoning_parts), usage
+    return "".join(text_parts), "".join(reasoning_parts), usage, finish_reason
 
 
 def build_chat_response(
@@ -731,6 +907,7 @@ def build_chat_response(
     text: str,
     reasoning: str,
     usage: Optional[Dict[str, Any]],
+    finish_reason: str = "stop",
 ) -> Dict[str, Any]:
     message: Dict[str, Any] = {"role": "assistant", "content": text}
     if reasoning:
@@ -744,7 +921,7 @@ def build_chat_response(
             {
                 "index": 0,
                 "message": message,
-                "finish_reason": "stop",
+                "finish_reason": finish_reason,
             }
         ],
     }
@@ -769,6 +946,8 @@ class SSEHandle:
         self.closed = True
         try:
             await self.resp.aclose()
+        except Exception as exc:  # noqa: BLE001
+            LOG.debug("failed to close upstream stream: %s", type(exc).__name__)
         finally:
             self.sem.release()
 
@@ -782,23 +961,9 @@ def upstream_headers(compose_id: int) -> Dict[str, str]:
         "User-Agent": USER_AGENT,
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
-    if UPSTREAM_COOKIE:
+    if UPSTREAM_COOKIE and compose_id in COOKIE_COMPOSE_IDS:
         headers["Cookie"] = UPSTREAM_COOKIE
     return headers
-
-
-def clean_app8_text(text: str) -> str:
-    original = text
-    cleaned = text.strip().lstrip("。，、,. \n\t")
-    for prefix in ("一句。", "一句，", "简洁。", "简洁，", "好的。", "好的，"):
-        if cleaned.startswith(prefix):
-            cleaned = cleaned[len(prefix):]
-            cleaned = cleaned.lstrip("。，、,. \n\t")
-            if cleaned.startswith("的"):
-                cleaned = cleaned[1:]
-            break
-    cleaned = cleaned.lstrip("。，、,. \n\t")
-    return cleaned or original
 
 
 def build_form_fields(payload: Dict[str, Any]) -> Dict[str, str]:
@@ -810,6 +975,8 @@ def build_form_fields(payload: Dict[str, Any]) -> Dict[str, str]:
         "thinking_budget",
         "internet_search",
         "deep_search",
+        "temperature",
+        "max_tokens",
         "session_id",
         "chat_only_id",
     ):
@@ -818,6 +985,9 @@ def build_form_fields(payload: Dict[str, Any]) -> Dict[str, str]:
             continue
         fields[key] = str(value)
     fields["compose_id"] = str(payload.get("compose_id") or APP8_SPEC["compose_id"])
+    images = payload.get("image_url")
+    if images:
+        fields["image_url"] = json.dumps(images, ensure_ascii=False)
     execution = payload.get("execution_context")
     agent = execution.get("agent") if isinstance(execution, dict) else None
     fields["execution_context[agent]"] = str(agent or "build")
@@ -850,9 +1020,12 @@ async def ensure_youke(rt: "Runtime") -> str:
             if isinstance(value, str) and value:
                 rt.youke = value
                 rt.youke_ts = time.time()
-                LOG.info("guest id acquired: %s...", value[:16])
+                LOG.info("guest id acquired")
         except Exception as exc:  # noqa: BLE001
-            LOG.warning("guest id fetch failed, continuing without youke_sign: %s", exc)
+            LOG.warning(
+                "guest id fetch failed, continuing without youke_sign: %s",
+                type(exc).__name__,
+            )
     return rt.youke
 
 
@@ -861,21 +1034,92 @@ async def ensure_session(rt: "Runtime", compose_id: int, youke: str) -> str:
     if youke:
         params["youke_sign"] = youke
     try:
-        resp = await rt.client.get(SESSION_URL, params=params, headers=upstream_headers(compose_id), timeout=15.0)
-        obj = resp.json()
-    except Exception as exc:  # noqa: BLE001
-        raise UpstreamError(f"Session creation failed: {exc}", 502, "session_error") from None
-    if not isinstance(obj, dict) or str(obj.get("e")) != "0" or not isinstance(obj.get("d"), str):
-        message = obj.get("m") if isinstance(obj, dict) else "Session creation failed"
-        raise UpstreamError(str(message or "Session creation failed"), 502, "session_error")
-    return obj["d"]
+        resp = await rt.client.get(
+            SESSION_URL,
+            params=params,
+            headers=upstream_headers(compose_id),
+            timeout=15.0,
+        )
+        try:
+            obj = resp.json()
+        except Exception:  # noqa: BLE001
+            obj = None
+    except httpx.TimeoutException:
+        raise UpstreamError(
+            "Session creation timed out.",
+            504,
+            "session_error",
+            code="upstream_session_timeout",
+        ) from None
+    except httpx.HTTPError:
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        ) from None
+    except Exception:  # noqa: BLE001
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        ) from None
+
+    if resp.status_code != 200:
+        if isinstance(obj, dict) and str(obj.get("e")) == "10042":
+            raise _upstream_code_error(obj.get("e"))
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        )
+    if not isinstance(obj, dict):
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        )
+    if str(obj.get("e")) != "0":
+        if str(obj.get("e")) == "10042":
+            raise _upstream_code_error(obj.get("e"))
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        )
+    session_id = obj.get("d")
+    if not isinstance(session_id, str) or not session_id:
+        raise UpstreamError(
+            "Session creation failed.",
+            502,
+            "session_error",
+            code="upstream_session_error",
+        )
+    return session_id
 
 
-async def delete_session(rt: "Runtime", compose_id: int, session_id: str) -> None:
+async def _session_response_ok(resp: httpx.Response) -> bool:
     try:
-        headers = upstream_headers(compose_id)
-        headers.pop("Content-Type", None)
-        await rt.client.post(
+        obj = resp.json()
+    except Exception:  # noqa: BLE001
+        return False
+    return (
+        resp.status_code == 200
+        and isinstance(obj, dict)
+        and str(obj.get("e")) == "0"
+    )
+
+
+async def delete_session(rt: "Runtime", compose_id: int, session_id: str) -> bool:
+    headers = upstream_headers(compose_id)
+    headers.pop("Content-Type", None)
+    confirmed = False
+    try:
+        resp = await rt.client.post(
             SESSION_UPDATE_URL,
             files={
                 "session_id": (None, session_id),
@@ -885,23 +1129,76 @@ async def delete_session(rt: "Runtime", compose_id: int, session_id: str) -> Non
             headers=headers,
             timeout=10.0,
         )
+        confirmed = await _session_response_ok(resp)
     except Exception as exc:  # noqa: BLE001
-        LOG.debug("session delete failed: %s", exc)
+        LOG.warning("session cleanup update failed: %s", type(exc).__name__)
+    if confirmed:
+        return True
+
+    try:
+        resp = await rt.client.post(
+            SESSION_DELETE_URL,
+            files={"session_id": (None, session_id)},
+            headers=headers,
+            timeout=10.0,
+        )
+        confirmed = await _session_response_ok(resp)
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("session cleanup fallback failed: %s", type(exc).__name__)
+    if not confirmed:
+        LOG.warning("session cleanup unconfirmed")
+    return confirmed
+
+
+class SessionCleaner:
+    """会话清理只执行一次；清理超时或失败都不覆盖已生成的回答。"""
+
+    def __init__(self, rt: "Runtime", compose_id: int, session_id: str) -> None:
+        self.rt = rt
+        self.compose_id = compose_id
+        self.session_id = session_id
+        self.done = False
+
+    async def __call__(self) -> None:
+        if self.done:
+            return
+        self.done = True
         try:
-            headers = upstream_headers(compose_id)
-            headers.pop("Content-Type", None)
-            await rt.client.post(
-                SESSION_DELETE_URL,
-                files={"session_id": (None, session_id)},
-                headers=headers,
-                timeout=10.0,
+            await asyncio.wait_for(
+                delete_session(self.rt, self.compose_id, self.session_id),
+                timeout=SESSION_CLEANUP_TIMEOUT,
             )
-        except Exception as fallback_exc:  # noqa: BLE001
-            LOG.debug("session delete fallback failed: %s", fallback_exc)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("session cleanup timed out or failed: %s", type(exc).__name__)
 
 
-async def open_upstream(rt: "Runtime", payload: Dict[str, Any], spec: Optional[Dict[str, Any]] = None) -> Tuple[Any, str]:
-    await rt.sem.acquire()
+async def _safe_close_response(resp: Optional[httpx.Response]) -> None:
+    if resp is None:
+        return
+    try:
+        await resp.aclose()
+    except Exception as exc:  # noqa: BLE001
+        LOG.debug("failed to close upstream response: %s", type(exc).__name__)
+
+
+async def open_upstream(
+    rt: "Runtime",
+    payload: Dict[str, Any],
+    spec: Optional[Dict[str, Any]] = None,
+    acquired: bool = False,
+) -> Tuple[Any, str]:
+    if not acquired:
+        await rt.sem.acquire()
+    released = False
+
+    def release() -> None:
+        nonlocal released
+        if not released:
+            released = True
+            rt.sem.release()
+
     compose_id = int(payload.get("compose_id") or DEFAULT_COMPOSE_ID)
     try:
         headers = upstream_headers(compose_id)
@@ -914,31 +1211,90 @@ async def open_upstream(rt: "Runtime", payload: Dict[str, Any], spec: Optional[D
             request = rt.client.build_request("POST", CHAT_URL, json=payload, headers=headers)
         resp = await rt.client.send(request, stream=True)
     except httpx.TimeoutException:
-        rt.sem.release()
-        raise UpstreamError("Upstream request timed out.", 504, "upstream_timeout") from None
-    except httpx.HTTPError as exc:
-        rt.sem.release()
-        raise UpstreamError(f"Upstream connection failed: {exc}", 502) from None
+        release()
+        raise UpstreamError(
+            "Upstream request timed out.",
+            504,
+            "upstream_timeout",
+            code="upstream_timeout",
+        ) from None
+    except httpx.HTTPError:
+        release()
+        raise UpstreamError(
+            "Upstream connection failed.",
+            502,
+            "upstream_error",
+            code="upstream_connection_error",
+        ) from None
+    except BaseException:
+        release()
+        raise
 
-    if resp.status_code != 200:
-        raw = await resp.aread()
-        await resp.aclose()
-        rt.sem.release()
-        snippet = raw[:200].decode("utf-8", "replace")
-        raise UpstreamError(f"Upstream HTTP {resp.status_code}: {snippet}", 502)
-
-    content_type = (resp.headers.get("content-type") or "").lower()
-    if "text/event-stream" in content_type:
-        return SSEHandle(resp, rt.sem), "sse"
-
-    raw = await resp.aread()
-    await resp.aclose()
-    rt.sem.release()
     try:
-        obj = json.loads(raw)
-    except Exception:  # noqa: BLE001
-        raise UpstreamError("Upstream returned invalid JSON.", 502) from None
-    return obj, "json"
+        if resp.status_code != 200:
+            LOG.warning("upstream returned HTTP %s", resp.status_code)
+            try:
+                await resp.aread()
+            except httpx.TimeoutException:
+                raise UpstreamError(
+                    "Upstream error response timed out.",
+                    504,
+                    "upstream_timeout",
+                    code="upstream_timeout",
+                ) from None
+            except httpx.HTTPError:
+                raise UpstreamError(
+                    "Upstream error response could not be read.",
+                    502,
+                    "upstream_error",
+                    code="upstream_connection_error",
+                ) from None
+            raise UpstreamError(
+                f"Upstream returned HTTP {resp.status_code}.",
+                502,
+                "upstream_error",
+                code="upstream_http_error",
+            )
+
+        content_type = (resp.headers.get("content-type") or "").lower()
+        if "text/event-stream" in content_type:
+            handle = SSEHandle(resp, rt.sem)
+            released = True
+            return handle, "sse"
+
+        try:
+            raw = await resp.aread()
+        except httpx.TimeoutException:
+            raise UpstreamError(
+                "Upstream response body timed out.",
+                504,
+                "upstream_timeout",
+                code="upstream_timeout",
+            ) from None
+        except httpx.HTTPError:
+            raise UpstreamError(
+                "Upstream response body could not be read.",
+                502,
+                "upstream_error",
+                code="upstream_connection_error",
+            ) from None
+        await _safe_close_response(resp)
+        release()
+        try:
+            obj = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            raise UpstreamError(
+                "Upstream returned invalid JSON.",
+                502,
+                "upstream_error",
+                code="upstream_invalid_json",
+            ) from None
+        return obj, "json"
+    except BaseException:
+        if not released:
+            await _safe_close_response(resp)
+            release()
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -949,10 +1305,13 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
     if not isinstance(body, dict):
         raise ClientError("The request body must be a JSON object.")
 
-    model = body.get("model") or DEFAULT_MODEL
-    if not isinstance(model, str) or not model.strip():
-        raise ClientError("model must be a non-empty string.", param="model")
-    model = model.strip()
+    if "model" in body:
+        model = body.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ClientError("model must be a non-empty string.", param="model")
+        model = model.strip()
+    else:
+        model = DEFAULT_MODEL
     spec = resolve_model(model)
     if spec is None:
         raise ClientError(
@@ -965,8 +1324,10 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
     if not isinstance(stream, bool):
         raise ClientError("stream must be a boolean.", param="stream")
 
-    if "n" in body and body["n"] not in (None, 1):
-        raise ClientError("Only n=1 is supported.", param="n")
+    if "n" in body:
+        n = body["n"]
+        if isinstance(n, bool) or not isinstance(n, int) or n != 1:
+            raise ClientError("Only n=1 is supported.", param="n")
 
     if body.get("tools") or body.get("functions"):
         if not IGNORE_TOOLS:
@@ -981,6 +1342,13 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
         raise ClientError("Only response_format=text is supported.", param="response_format")
 
     content, history, images = build_messages(body.get("messages"))
+    if spec.get("form") and images and not APP8_IMAGES:
+        raise ClientError(
+            "Image input for the app 8 form path is not verified. "
+            "Set SXW_APP8_IMAGES=true to send the image_url field.",
+            param="messages",
+            code="app8_images_unverified",
+        )
 
     compose_id = int(spec["compose_id"])
     payload: Dict[str, Any] = {
@@ -1013,8 +1381,18 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
         payload["temperature"] = float(temperature)
 
     max_tokens = body.get("max_tokens")
+    max_completion_tokens = body.get("max_completion_tokens")
+    if (
+        max_tokens is not None
+        and max_completion_tokens is not None
+        and max_tokens != max_completion_tokens
+    ):
+        raise ClientError(
+            "max_tokens and max_completion_tokens must match when both are provided.",
+            param="max_tokens",
+        )
     if max_tokens is None:
-        max_tokens = body.get("max_completion_tokens")
+        max_tokens = max_completion_tokens
     if max_tokens is not None:
         if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens < 1:
             raise ClientError("max_tokens must be a positive integer.", param="max_tokens")
@@ -1022,23 +1400,60 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
 
     include_usage = False
     stream_options = body.get("stream_options")
-    if isinstance(stream_options, dict):
-        include_usage = bool(stream_options.get("include_usage"))
+    if stream_options is not None:
+        if not isinstance(stream_options, dict):
+            raise ClientError("stream_options must be an object.", param="stream_options")
+        if "include_usage" in stream_options:
+            value = stream_options["include_usage"]
+            if not isinstance(value, bool):
+                raise ClientError(
+                    "stream_options.include_usage must be a boolean.",
+                    param="stream_options.include_usage",
+                )
+            include_usage = value
 
     return model, spec, payload, stream, include_usage
 
 
-async def with_session_cleanup(
-    chunks: AsyncIterator[Dict[str, Any]],
-    rt: "Runtime",
-    compose_id: int,
-    session_id: str,
-) -> AsyncIterator[Dict[str, Any]]:
-    try:
-        async for chunk in chunks:
-            yield chunk
-    finally:
-        await delete_session(rt, compose_id, session_id)
+def _session_cleaner(
+    rt: "Runtime", compose_id: int, session_id: Optional[str]
+) -> Optional[SessionCleaner]:
+    if not session_id:
+        return None
+    return SessionCleaner(rt, compose_id, session_id)
+
+
+async def _run_session_cleanup(cleanup: Optional[SessionCleaner]) -> None:
+    if cleanup is not None:
+        await cleanup()
+
+
+def _json_response(
+    payload: Dict[str, Any],
+    status_code: int,
+    cleanup: Optional[SessionCleaner],
+) -> JSONResponse:
+    background = (
+        BackgroundTask(_run_session_cleanup, cleanup) if cleanup is not None else None
+    )
+    return JSONResponse(payload, status_code=status_code, background=background)
+
+
+def _error_response(
+    exc: Any,
+    cleanup: Optional[SessionCleaner],
+) -> JSONResponse:
+    return _json_response(exc.body(), exc.status_code, cleanup)
+
+
+async def _finalize_stream(
+    handle: Optional[SSEHandle],
+    cleanup: Optional[SessionCleaner],
+) -> None:
+    if handle is not None:
+        await handle.aclose()
+    if cleanup is not None:
+        await cleanup()
 
 
 async def chat_core(rt: "Runtime", body: Any):
@@ -1050,81 +1465,141 @@ async def chat_core(rt: "Runtime", body: Any):
         payload["youke_sign"] = youke
 
     session_id: Optional[str] = None
-    if spec.get("session") or compose_id == 8:
-        try:
-            session_id = await ensure_session(rt, compose_id, youke)
-        except UpstreamError as exc:
-            return JSONResponse(exc.body(), status_code=exc.status_code)
-        payload["session_id"] = session_id
-
-    chat_id = "chatcmpl-" + secrets.token_hex(12)
-    created = int(time.time())
-
+    cleanup: Optional[SessionCleaner] = None
+    queue_held = False
     try:
-        upstream, kind = await open_upstream(rt, payload, spec)
+        try:
+            await asyncio.wait_for(rt.sem.acquire(), timeout=QUEUE_TIMEOUT)
+        except asyncio.TimeoutError:
+            busy = UpstreamError(
+                "Proxy is busy; retry later.",
+                503,
+                "server_error",
+                code="queue_timeout",
+            )
+            return _error_response(busy, None)
+        queue_held = True
+
+        if spec.get("session") or compose_id == 8:
+            try:
+                session_id = await ensure_session(rt, compose_id, youke)
+            except UpstreamError as exc:
+                return _error_response(exc, None)
+            payload["session_id"] = session_id
+            cleanup = _session_cleaner(rt, compose_id, session_id)
+
+        chat_id = "chatcmpl-" + secrets.token_hex(12)
+        created = int(time.time())
+        queue_held = False
+        upstream, kind = await open_upstream(rt, payload, spec, acquired=True)
     except UpstreamError as exc:
-        if session_id:
-            await delete_session(rt, compose_id, session_id)
-        return JSONResponse(exc.body(), status_code=exc.status_code)
+        return _error_response(exc, cleanup)
+    except asyncio.CancelledError:
+        if cleanup is not None:
+            await asyncio.shield(cleanup())
+        raise
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("upstream setup failed: %s", type(exc).__name__)
+        err = UpstreamError(
+            "Upstream setup failed.",
+            502,
+            "upstream_error",
+            code="upstream_setup_error",
+        )
+        return _error_response(err, cleanup)
+    finally:
+        if queue_held:
+            rt.sem.release()
 
     if kind == "json":
         try:
             answer, usage = extract_json_answer(upstream)
         except UpstreamError as exc:
-            if session_id:
-                await delete_session(rt, compose_id, session_id)
-            return JSONResponse(exc.body(), status_code=exc.status_code)
+            return _error_response(exc, cleanup)
 
         events = single_event(answer, usage)
         if not stream:
-            text, reasoning, collected_usage = await collect_chat(events, model, chat_id, created)
-            if spec.get("form"):
-                text = clean_app8_text(text)
-            if session_id:
-                await delete_session(rt, compose_id, session_id)
-            return JSONResponse(
-                build_chat_response(chat_id, model, created, text, reasoning, collected_usage)
+            try:
+                text, reasoning, collected_usage, finish_reason = await collect_chat(
+                    events, model, chat_id, created
+                )
+            except UpstreamError as exc:
+                return _error_response(exc, cleanup)
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("upstream processing failed: %s", type(exc).__name__)
+                err = UpstreamError(
+                    "Upstream processing failed.",
+                    502,
+                    "upstream_error",
+                    code="upstream_processing_error",
+                )
+                return _error_response(err, cleanup)
+            return _json_response(
+                build_chat_response(
+                    chat_id,
+                    model,
+                    created,
+                    text,
+                    reasoning,
+                    collected_usage,
+                    finish_reason,
+                ),
+                200,
+                cleanup,
             )
 
         chunks = iter_openai_chunks(events, model, chat_id, created, include_usage)
-        if session_id:
-            chunks = with_session_cleanup(chunks, rt, compose_id, session_id)
         return StreamingResponse(
-            sse_wrap(chunks),
+            sse_wrap(chunks, None, cleanup),
             media_type="text/event-stream",
             headers=SSE_HEADERS,
+            background=BackgroundTask(_finalize_stream, None, cleanup),
         )
 
     handle: SSEHandle = upstream
-    events = iter_sse(handle.resp)
+    events = iter_sse(handle.resp, DONE_IS_COMPLETE)
 
     if stream:
         chunks = iter_openai_chunks(events, model, chat_id, created, include_usage)
-        if session_id:
-            chunks = with_session_cleanup(chunks, rt, compose_id, session_id)
         return StreamingResponse(
-            sse_wrap(chunks, handle),
+            sse_wrap(chunks, handle, cleanup),
             media_type="text/event-stream",
             headers=SSE_HEADERS,
+            background=BackgroundTask(_finalize_stream, handle, cleanup),
         )
 
     try:
         try:
-            text, reasoning, usage = await collect_chat(events, model, chat_id, created)
-            if spec.get("form"):
-                text = clean_app8_text(text)
+            text, reasoning, usage, finish_reason = await collect_chat(
+                events, model, chat_id, created
+            )
         except UpstreamError as exc:
-            return JSONResponse(exc.body(), status_code=exc.status_code)
+            return _error_response(exc, cleanup)
         except Exception as exc:  # noqa: BLE001
-            LOG.exception("Unhandled upstream error")
-            err = UpstreamError(f"Upstream processing failed: {exc}", 502)
-            return JSONResponse(err.body(), status_code=err.status_code)
+            LOG.warning("upstream processing failed: %s", type(exc).__name__)
+            err = UpstreamError(
+                "Upstream processing failed.",
+                502,
+                "upstream_error",
+                code="upstream_processing_error",
+            )
+            return _error_response(err, cleanup)
     finally:
         await handle.aclose()
-        if session_id:
-            await delete_session(rt, compose_id, session_id)
 
-    return JSONResponse(build_chat_response(chat_id, model, created, text, reasoning, usage))
+    return _json_response(
+        build_chat_response(
+            chat_id,
+            model,
+            created,
+            text,
+            reasoning,
+            usage,
+            finish_reason,
+        ),
+        200,
+        cleanup,
+    )
 
 
 SSE_HEADERS = {
@@ -1137,23 +1612,41 @@ SSE_HEADERS = {
 async def sse_wrap(
     chunks: AsyncIterator[Dict[str, Any]],
     handle: Optional[SSEHandle] = None,
+    cleanup: Optional[SessionCleaner] = None,
 ) -> AsyncIterator[str]:
     try:
-        async for chunk in chunks:
-            yield "data: " + json.dumps(chunk, ensure_ascii=False, separators=(",", ":")) + "\n\n"
-    except UpstreamError as exc:
-        yield "data: " + json.dumps(exc.body(), ensure_ascii=False, separators=(",", ":")) + "\n\n"
-    except Exception as exc:  # noqa: BLE001
-        LOG.exception("Streaming failed")
-        err = UpstreamError(f"Proxy streaming failed: {exc}", 502)
-        yield "data: " + json.dumps(err.body(), ensure_ascii=False, separators=(",", ":")) + "\n\n"
-    finally:
-        if handle is not None:
-            try:
+        try:
+            async for chunk in chunks:
+                yield "data: " + json.dumps(
+                    chunk, ensure_ascii=False, separators=(",", ":")
+                ) + "\n\n"
+        except UpstreamError as exc:
+            yield "data: " + json.dumps(
+                exc.body(), ensure_ascii=False, separators=(",", ":")
+            ) + "\n\n"
+        except Exception as exc:  # noqa: BLE001
+            LOG.warning("streaming failed: %s", type(exc).__name__)
+            err = UpstreamError(
+                "Proxy streaming failed.",
+                502,
+                "server_error",
+                code="proxy_stream_error",
+            )
+            yield "data: " + json.dumps(
+                err.body(), ensure_ascii=False, separators=(",", ":")
+            ) + "\n\n"
+        finally:
+            if handle is not None:
                 await handle.aclose()
-            except Exception:  # noqa: BLE001
-                LOG.exception("Failed to close upstream stream")
-    yield "data: [DONE]\n\n"
+        yield "data: [DONE]\n\n"
+    finally:
+        if cleanup is not None:
+            try:
+                await asyncio.shield(cleanup())
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                LOG.warning("stream cleanup failed: %s", type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -1169,8 +1662,16 @@ class Runtime:
         self.youke_ts = 0.0
 
 
+def validate_config() -> None:
+    if (UPSTREAM_COOKIE or HOST not in LOOPBACK_HOSTS) and not PROXY_API_KEY:
+        raise RuntimeError(
+            "PROXY_API_KEY is required when SXW_COOKIE is set or HOST is non-loopback."
+        )
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    validate_config()
     rt = Runtime()
     rt.client = httpx.AsyncClient(
         timeout=httpx.Timeout(UPSTREAM_TIMEOUT, connect=10.0, write=30.0, pool=10.0),
@@ -1202,11 +1703,41 @@ app = FastAPI(
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+class RequestIDMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        incoming = {key.lower(): value for key, value in scope.get("headers", [])}
+        rid = (incoming.get(b"x-request-id") or b"").decode("latin-1").strip()
+        rid = rid or f"req_{secrets.token_hex(8)}"
+        token = REQUEST_ID.set(rid)
+        state = scope.get("state") or {}
+        scope["state"] = {**state, "request_id": rid}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = rid
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            REQUEST_ID.reset(token)
+
+
+app.add_middleware(RequestIDMiddleware)
 
 
 def check_auth(request: Request) -> Optional[JSONResponse]:
@@ -1301,8 +1832,13 @@ async def chat_completions(request: Request):
     except UpstreamError as exc:
         return JSONResponse(exc.body(), status_code=exc.status_code)
     except Exception as exc:  # noqa: BLE001
-        LOG.exception("Unhandled error in /v1/chat/completions")
-        err = UpstreamError(f"Internal proxy error: {exc}", 500, "server_error")
+        LOG.warning("Unhandled error in chat completions: %s", type(exc).__name__)
+        err = UpstreamError(
+            "Internal proxy error.",
+            500,
+            "server_error",
+            code="internal_error",
+        )
         return JSONResponse(err.body(), status_code=500)
 
 
@@ -1311,7 +1847,7 @@ if __name__ == "__main__":
 
     uvicorn.run(
         app,
-        host=os.getenv("HOST", "127.0.0.1"),
+        host=HOST,
         port=int(os.getenv("PORT", "8787")),
         log_level=os.getenv("LOG_LEVEL", "info").lower(),
     )
