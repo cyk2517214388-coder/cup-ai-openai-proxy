@@ -29,8 +29,12 @@ test-results/
 inj_results.json
 leak_results.json
 
-# local research tests: keep only the three official tests
+# tests: keep the maintained suite; research scripts stay local
 tests/*
-!tests/unit_test.py
-!tests/httpx_test.py
-!tests/sdk_test.py
+!tests/test_proxy_offline.py
+!tests/test_unit.py
+!tests/check_suite.py
+!tests/manual/
+!tests/manual/httpx_test.py
+!tests/manual/sdk_test.py
+!tests/manual/README.md

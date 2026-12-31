@@ -1,8 +1,10 @@
-﻿import httpx
+import os
+import httpx
 from openai import OpenAI
 
+api_key = os.getenv("PROXY_API_KEY", "") or "not-needed"
 http_client = httpx.Client(trust_env=False, timeout=180)
-client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key="sk-no-key", http_client=http_client)
+client = OpenAI(base_url="http://127.0.0.1:8787/v1", api_key=api_key, http_client=http_client)
 
 resp = client.chat.completions.create(
     model="shixiaowen",

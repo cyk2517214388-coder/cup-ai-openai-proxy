@@ -1,6 +1,8 @@
-﻿import json, httpx
+import json, os, httpx
 
-client = httpx.Client(base_url="http://127.0.0.1:8787", headers={"Authorization": "Bearer sk-no-key"}, trust_env=False, timeout=180)
+api_key = os.getenv("PROXY_API_KEY", "")
+headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+client = httpx.Client(base_url="http://127.0.0.1:8787", headers=headers, trust_env=False, timeout=180)
 
 r = client.post("/v1/chat/completions", json={
     "model": "shixiaowen",
