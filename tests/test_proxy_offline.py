@@ -16,6 +16,8 @@ import httpx
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app as proxy
+import config
+from metrics import METRICS
 
 
 class TimeoutBody(httpx.AsyncByteStream):
@@ -41,11 +43,12 @@ def join_field(chunks, name):
 class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         overrides = patch.multiple(
-            proxy, USE_YOUKE=False, PROXY_API_KEY="", UPSTREAM_COOKIE="",
+            config, USE_YOUKE=False, PROXY_API_KEY="", UPSTREAM_COOKIE="",
             SYSTEM_MODE="prepend", HISTORY_LIMIT=20,
         )
         overrides.start()
         self.addCleanup(overrides.stop)
+        METRICS.reset()
         self.replies = []
         self.sent = []
         self.rt = proxy.Runtime()
@@ -157,7 +160,7 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("error" in part for part in chunks))
 
     async def test_auth_required(self):
-        with patch.object(proxy, "PROXY_API_KEY", "secret"):
+        with patch.object(config, "PROXY_API_KEY", "secret"):
             res = await self.local.post("/v1/chat/completions", json={
                 "model": "shixiaowen",
                 "messages": [{"role": "user", "content": "测试"}],
@@ -202,7 +205,7 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.json()["error"]["param"], "messages[2]")
         self.assertEqual(self.sent, [])
 
-        with patch.object(proxy, "IGNORE_TOOLS", True):
+        with patch.object(config, "IGNORE_TOOLS", True):
             self.replies.append(httpx.Response(200, json={"e": 0, "d": {"answer": "OK"}}))
             res = await self.local.post("/v1/chat/completions", json={
                 "model": "shixiaowen", "messages": messages,
@@ -225,7 +228,7 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [])
 
         self.replies.append(httpx.Response(200, json={"e": 0, "d": {"answer": "OK"}}))
-        with patch.object(proxy, "APP8_IMAGES", True):
+        with patch.object(config, "APP8_IMAGES", True):
             res = await self.local.post("/v1/chat/completions", json={
                 "model": "app:8", "messages": messages,
             })
@@ -295,10 +298,47 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         )
         self.addAsyncCleanup(client.aclose)
         self.rt.client = client
-        with patch.object(proxy, "SESSION_CLEANUP_TIMEOUT", 0.01):
+        with patch.object(config, "SESSION_CLEANUP_TIMEOUT", 0.01):
             cleaner = proxy.SessionCleaner(self.rt, 8, "sid")
             await cleaner()
         self.assertTrue(cleaner.done)
+
+    async def test_metrics_record_success_and_total(self):
+        res = await self.chat(
+            httpx.Response(200, json={"e": 0, "d": {"answer": "OK"}})
+        )
+        self.assertEqual(res.status_code, 200)
+        metrics_res = await self.local.get("/metrics")
+        self.assertEqual(metrics_res.status_code, 200)
+        bucket = metrics_res.json()["models"]["shixiaowen"]
+        self.assertEqual(bucket["requests"], 1)
+        self.assertEqual(bucket["successes"], 1)
+        self.assertEqual(bucket["error_types"], {})
+        self.assertEqual(bucket["queue_seconds"]["count"], 1)
+        self.assertEqual(bucket["total_seconds"]["count"], 1)
+
+    async def test_metrics_record_stream_first_token(self):
+        res = await self.chat(
+            sse(
+                {"e": 0, "d": {"answer": "x"}},
+                {"e": 1, "d": {"answer": "x"}},
+            ),
+            stream=True,
+        )
+        self.assertEqual(res.status_code, 200)
+        metrics_res = await self.local.get("/metrics")
+        bucket = metrics_res.json()["models"]["shixiaowen"]
+        self.assertGreaterEqual(bucket["first_token_seconds"]["count"], 1)
+        self.assertEqual(bucket["successes"], 1)
+
+    async def test_metrics_record_stream_error(self):
+        await self.chat(sse({"e": 0, "d": {"answer": "half"}}), stream=True)
+        metrics_res = await self.local.get("/metrics")
+        bucket = metrics_res.json()["models"]["shixiaowen"]
+        self.assertGreaterEqual(bucket["errors"], 1)
+        self.assertGreaterEqual(
+            bucket["error_types"].get("upstream_incomplete_stream", 0), 1
+        )
 
     async def test_queue_timeout_before_session(self):
         calls = []
@@ -313,7 +353,7 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(client.aclose)
         self.rt.client = client
         self.rt.sem = asyncio.Semaphore(0)
-        with patch.object(proxy, "QUEUE_TIMEOUT", 0.01):
+        with patch.object(config, "QUEUE_TIMEOUT", 0.01):
             res = await self.chat(
                 httpx.Response(200, json={"e": 0, "d": {"answer": "OK"}}),
                 model="app:8",
@@ -323,7 +363,7 @@ class OfflineProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, [])
 
     async def test_request_id_header_and_error(self):
-        with patch.object(proxy, "PROXY_API_KEY", "secret"):
+        with patch.object(config, "PROXY_API_KEY", "secret"):
             res = await self.local.post(
                 "/v1/chat/completions",
                 headers={"X-Request-ID": "req_test"},

@@ -7,6 +7,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import app as proxy
+import config
 
 
 class UnitTests(unittest.TestCase):
@@ -27,6 +28,10 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(ctx.exception.status_code, 502)
         with self.assertRaises(proxy.UpstreamError) as ctx:
             proxy.extract_json_answer({"e": 10042, "d": [], "m": "请重新登陆"})
+        self.assertEqual(ctx.exception.status_code, 401)
+        self.assertEqual(ctx.exception.code, "upstream_login_expired")
+        with self.assertRaises(proxy.UpstreamError) as ctx:
+            proxy.extract_json_answer({"e": 1, "d": [], "m": "暂无权限"})
         self.assertEqual(ctx.exception.status_code, 401)
         self.assertEqual(ctx.exception.code, "upstream_login_expired")
 
@@ -75,7 +80,7 @@ class UnitTests(unittest.TestCase):
         with self.assertRaises(proxy.ClientError) as ctx:
             proxy.build_messages(messages)
         self.assertEqual(ctx.exception.param, "messages[2]")
-        with patch.object(proxy, "IGNORE_TOOLS", True):
+        with patch.object(config, "IGNORE_TOOLS", True):
             content, history, _ = proxy.build_messages(messages)
         self.assertIn("[工具结果]", content)
         self.assertIn("结果", content)
@@ -103,24 +108,24 @@ class UnitTests(unittest.TestCase):
             {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
         ]}]
         base = {"model": "app:8", "messages": messages}
-        with patch.object(proxy, "APP8_IMAGES", False):
+        with patch.object(config, "APP8_IMAGES", False):
             with self.assertRaises(proxy.ClientError) as ctx:
                 proxy.prepare_request(base)
             self.assertEqual(ctx.exception.code, "app8_images_unverified")
-        with patch.object(proxy, "APP8_IMAGES", True):
+        with patch.object(config, "APP8_IMAGES", True):
             _, spec, payload, _, _ = proxy.prepare_request(base)
             fields = proxy.build_form_fields(payload)
         self.assertTrue(spec["form"])
         self.assertIn("image_url", fields)
 
     def test_cookie_isolation(self):
-        with patch.object(proxy, "UPSTREAM_COOKIE", "cookie_vjuid_login=dummy"):
+        with patch.object(config, "UPSTREAM_COOKIE", "cookie_vjuid_login=dummy"):
             self.assertNotIn("Cookie", proxy.upstream_headers(3))
             self.assertIn("Cookie", proxy.upstream_headers(8))
 
     def test_validate_config(self):
         with patch.multiple(
-            proxy,
+            config,
             UPSTREAM_COOKIE="cookie_vjuid_login=dummy",
             PROXY_API_KEY="",
             HOST="127.0.0.1",
@@ -128,13 +133,13 @@ class UnitTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 proxy.validate_config()
         with patch.multiple(
-            proxy,
+            config,
             UPSTREAM_COOKIE="cookie_vjuid_login=dummy",
             PROXY_API_KEY="secret",
             HOST="127.0.0.1",
         ):
             proxy.validate_config()
-        with patch.multiple(proxy, UPSTREAM_COOKIE="", PROXY_API_KEY="", HOST="0.0.0.0"):
+        with patch.multiple(config, UPSTREAM_COOKIE="", PROXY_API_KEY="", HOST="0.0.0.0"):
             with self.assertRaises(RuntimeError):
                 proxy.validate_config()
 

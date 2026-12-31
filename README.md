@@ -12,6 +12,7 @@
 - `POST /v1/chat/completions`（流式 SSE / 非流式 JSON）
 - `GET /v1/models/{id}`
 - `GET /health`
+- `GET /metrics`（按模型统计请求、错误、排队与首字耗时；配置密钥后同样鉴权）
 
 ---
 
@@ -364,7 +365,13 @@ SXW_APP8_IMAGES=false
 
 ```
 cup-ai-openai-proxy/
-├── app.py                # 全部代理逻辑
+├── app.py                # FastAPI 启动、路由、鉴权、CORS、request_id
+├── config.py             # 配置、模型注册表、启动校验
+├── errors.py             # ClientError / UpstreamError / request_id
+├── protocol.py           # messages、think 标签、SSE 解析、OpenAI chunk
+├── upstream.py           # 上游 HTTP、会话、SSEHandle、并发名额
+├── service.py            # chat_core、prepare_request、sse_wrap
+├── metrics.py            # 按模型的请求/错误/排队/首字耗时
 ├── requirements.txt
 ├── requirements-dev.txt
 ├── .env.example
@@ -398,7 +405,7 @@ python tests\check_suite.py
 python -m unittest discover -s tests -p "test_*.py" -v
 ```
 
-`tests/check_suite.py` 会检查收集到的用例数（至少 8 个）并运行全部 `test_*.py`；当前共 34 个用例，包含评审的 8 个离线回归用例。
+`tests/check_suite.py` 会检查收集到的用例数（至少 8 个）并运行全部 `test_*.py`；当前共 37 个用例，包含评审的 8 个离线回归用例。
 
 手工联调（先启动服务，设置 `PROXY_API_KEY`）：
 
@@ -443,8 +450,10 @@ python tests\manual\sdk_test.py
 - 正文：app 8 不再剥离 `.gitignore` 前导点或代码缩进；ThinkFilter 只缓存可能组成标签的后缀，短答首字不再固定等待 16 个字符。
 - 登录：Cookie 只发给 `compose_id=8`；配置 Cookie 或非回环监听时 `PROXY_API_KEY` 必填；`CORS_ORIGINS` 白名单；错误响应带 `request_id`；日志不记录 Cookie、会话标识或原始正文。
 - 输入：末尾 `tool` 消息默认 400，`IGNORE_TOOLS=true` 才降级；`n` 只接受整数 1；`include_usage` 只接受布尔值；空 `model` 报错；`temperature`/`max_tokens` 写入 app 8 表单；app 8 图片需 `SXW_APP8_IMAGES=true`。
-- 容器：Dockerfile 只复制 `app.py`；`.dockerignore` 排除 `.git`、`.env.*`、`cookies.txt`、`secrets/`；示例端口绑定 `127.0.0.1:8787`。
-- 测试：`tests/check_suite.py` 强制至少 8 个用例；`.github/workflows/tests.yml` 在 push 和 PR 中运行同一套离线测试。
+- 运行指标：`metrics.py` 按模型统计请求、成功/失败、错误类型、排队、首字和总耗时，返回 count/中位数/p95；`GET /metrics` 输出当前快照。指标在进程内，重启清零。
+- 模块：`app.py` 只保留路由/启动/鉴权/CORS/request_id；`config`、`errors`、`protocol`、`upstream`、`service`、`metrics` 分别维护配置、错误信封、协议转换、上游会话、聊天编排和指标。
+- 容器：Dockerfile 显式复制 `app.py` 与 `config/errors/protocol/upstream/service/metrics` 模块；`.dockerignore` 排除 `.git`、`.env.*`、`cookies.txt`、`secrets/`；示例端口绑定 `127.0.0.1:8787`。
+- 测试：`tests/check_suite.py` 强制至少 8 个用例；当前 37 个；`.github/workflows/tests.yml` 在 push 和 PR 中运行同一套离线测试。
 
 ---
 
