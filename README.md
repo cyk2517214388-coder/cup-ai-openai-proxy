@@ -1,13 +1,15 @@
-# sxw2api —— 石小问 / DeepSeek 内网 OpenAI 兼容反向代理
+# 中国石油大学（北京）智能体反向代理服务 (sxw2api)
 
-把 **中国石油大学（北京）校园智能助手「石小问」**（`app=3`）和 **「DeepSeek 内网」通用问答**（`app=8`）封装成 OpenAI 兼容接口：
+本项目将中国石油大学（北京）的智能体（石小问 app 3、DeepSeek 内网 app 8）的私有通信接口封装为兼容常用 OpenAI 接口格式的 RESTful API 服务。
+
+石小问 app 3 游客即可问答；DeepSeek 内网 app 8 需要登录 Cookie（`cookie_vjuid_login`）。支持多轮 `history`、`chat_only_id`、图片 URL、深度搜索参数，流式（SSE）与非流式响应；自动剥离上游泄漏的 `<think>...</think>` 推理内容并放进 `reasoning_content`。可通过自定义 OpenAI 接口接入 Chatbox、Cherry Studio、NextChat、LobeChat、OneAPI / New API 等主流客户端；具体可用功能取决于客户端配置和上游能力。
+
+> 本项目是独立的协议适配服务；完整 OpenAI API 的其余部分由客户端/上游承担；兼容模型名指向中国石油大学（北京）的智能体平台；上游内容范围、账户配额及使用规则仍然适用。接口支持范围见下文。
 
 - `GET /v1/models`
 - `POST /v1/chat/completions`（流式 SSE / 非流式 JSON）
 - `GET /v1/models/{id}`
 - `GET /health`
-
-已在真实上游跑通：app 3 游客模式即可问答，无需 Cookie；app 8 需要登录 Cookie（`cookie_vjuid_login`），走 multipart 表单、`session_id` 和 `DeepSeek-V4`，可做通用问答。支持多轮 `history`、`chat_only_id`、图片 URL、深度搜索参数；自动剥离上游泄漏的 `<think>...</think>` 推理内容并放进 `reasoning_content`。
 
 ---
 
