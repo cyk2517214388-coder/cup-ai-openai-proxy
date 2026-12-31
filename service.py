@@ -69,7 +69,7 @@ def prepare_request(body: Any) -> Tuple[str, Dict[str, Any], Dict[str, Any], boo
         if not config.IGNORE_TOOLS:
             raise ClientError(
                 "tools/functions are not supported by this upstream. "
-                "Set config.IGNORE_TOOLS=true to drop them and use plain chat.",
+                "Set IGNORE_TOOLS=true to drop them and use plain chat.",
                 param="tools",
             )
 

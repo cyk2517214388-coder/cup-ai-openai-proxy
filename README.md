@@ -302,7 +302,7 @@ SXW_APP8_DEEP_SEARCH=2
 SXW_APP8_IMAGES=false
 ```
 
-- `SXW_APP8_INTERNET_SEARCH=1` 可试联网搜索；`thinking_budget` 控制思考预算，调低会更快。登录 Cookie 过期后更新 `SXW_COOKIE` 并重启代理。
+- `SXW_APP8_INTERNET_SEARCH=1` 可试联网搜索；`thinking_budget` 控制思考预算，调低会更快。登录 Cookie 是短时票据，当前样本约 5 小时到期；过期后 session 返回 HTTP 200、`e=1`、`m=暂无权限`，需要更新 `SXW_COOKIE` 并重启代理。
 - app 8 的最终答案在 `content`，思考过程在 `reasoning_content`；代理会剥离 `<think>...</think>`。
 - app 8 图片输入需要显式开启 `SXW_APP8_IMAGES=true` 后才会写入 `image_url`；真实上游是否识别仍需联调。默认 `false` 时请求会返回 400 和 `app8_images_unverified`。
 
@@ -454,6 +454,15 @@ python tests\manual\sdk_test.py
 - 模块：`app.py` 只保留路由/启动/鉴权/CORS/request_id；`config`、`errors`、`protocol`、`upstream`、`service`、`metrics` 分别维护配置、错误信封、协议转换、上游会话、聊天编排和指标。
 - 容器：Dockerfile 显式复制 `app.py` 与 `config/errors/protocol/upstream/service/metrics` 模块；`.dockerignore` 排除 `.git`、`.env.*`、`cookies.txt`、`secrets/`；示例端口绑定 `127.0.0.1:8787`。
 - 测试：`tests/check_suite.py` 强制至少 8 个用例；当前 37 个；`.github/workflows/tests.yml` 在 push 和 PR 中运行同一套离线测试。
+
+---
+
+## 12. 登录票据生命周期与自动续期
+
+- `cookie_vjuid_login` 是短时登录票据，有寿命；当前样本约 5 小时到期。到期后 app 8 session 返回 HTTP 200、`e=1`、`m=暂无权限`；本代理映射为 401 `upstream_login_expired`；Orbit 的 DeepSeek 会写“DeepSeek 暂时没有给出回答…”兜底。
+- 浏览器 SSO 的刷新与 `.env`、Orbit `.dev.vars`、Cloudflare Pages secret 的静态副本分开。约每 5 小时需要同步一次，或使用自动续期。
+- Orbit 生产把最新 Cookie 放在 D1 表 `runtime_secrets`（key `app8_cookie`），Worker 先读 D1，再回退 `SHIXIAOWEN_COOKIE`；`scripts/refresh-app8-cookie.py` 每 2 小时从 Edge SSO 读取新 Cookie，写入 D1、Pages secret、本地 `.dev.vars` 和本项目的 `.env`。Windows 任务计划名称：`Orbit-Refresh-App8-Cookie`。
+- 自动续期依赖 Edge 的 SSO 会话；SSO/MFA 过期时仍然需要重新登录。学校修改登录协议或上游字段时，刷新脚本和表单字段要跟着改。绝对永久没有保证，长期自动续期可以做到。
 
 ---
 

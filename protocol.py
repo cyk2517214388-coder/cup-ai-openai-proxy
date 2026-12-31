@@ -121,7 +121,7 @@ def build_messages(messages: Any) -> Tuple[str, List[Dict[str, str]], List[str]]
         )
         raise ClientError(
             "Trailing tool calls/results are not supported by this upstream. "
-            "Set config.IGNORE_TOOLS=true to send them as plain-text context.",
+            "Set IGNORE_TOOLS=true to send them as plain-text context.",
             param=f"messages[{offending.get('source_index', 0)}]",
             code="tools_not_supported",
         )

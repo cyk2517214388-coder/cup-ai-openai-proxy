@@ -215,6 +215,6 @@ if __name__ == "__main__":
     uvicorn.run(
         app,
         host=config.HOST,
-        port=int(os.getenv("config.PORT", "8787")),
-        log_level=os.getenv("config.LOG_LEVEL", "info").lower(),
+        port=config.PORT,
+        log_level=config.LOG_LEVEL,
     )
